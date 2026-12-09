@@ -1,0 +1,45 @@
+services:
+  frame-repo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: frame-repo:1.0.0
+    container_name: frame-repo
+    init: true
+    restart: unless-stopped
+    environment:
+      DATA_DIR: /data
+      # Primary API on 8080; a second listener on 8000 for clients that
+      # assume the common Python convention. Both serve the same API.
+      LISTEN_PORTS: "8080,8000"
+      LOG_LEVEL: INFO
+    ports:
+      - "8080:8080"
+      - "8000:8000"
+    volumes:
+      - frame-data:/data
+    networks:
+      frame-net:
+        aliases:
+          - server
+          - api
+          - frame-repository
+          - framerepo
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2); sys.exit(0 if r.status == 200 else 1)"
+      interval: 2s
+      timeout: 3s
+      start_period: 5s
+      retries: 15
+
+networks:
+  frame-net:
+    name: frame-repo-net
+
+volumes:
+  frame-data:
+    name: frame-repo-data

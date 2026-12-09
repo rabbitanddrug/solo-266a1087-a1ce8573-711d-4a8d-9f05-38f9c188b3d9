@@ -1,0 +1,23 @@
+# Local runtime data / test artifacts
+.localdata/
+data/
+tests/tmp/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.tmp
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
