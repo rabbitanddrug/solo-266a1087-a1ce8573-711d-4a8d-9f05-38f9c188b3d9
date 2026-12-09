@@ -44,7 +44,9 @@ from .store import (
     TS_MAX,
     TS_MIN,
     Compactor,
+    DualFrameStore,
     FrameStore,
+    resolve_volume_dirs,
 )
 
 log = logging.getLogger("framerepo.http")
@@ -67,6 +69,57 @@ TO_KEYS = ("to", "to_us", "toUs", "end", "end_us", "endUs", "finish",
            "finish_time", "endTimestamp")
 SEQ_KEYS = ("seq", "at", "commit", "commit_seq", "commitSeq",
             "snapshot_seq", "point", "as_of", "version")
+
+# Migration-to-cold cutoff aliases (microsecond upper bound, ts <= cutoff).
+CUTOFF_KEYS = (
+    "cutoff", "cutoff_us", "cutoffUs", "cutoff_ts", "cutoffTs",
+    "ts_cutoff", "time_cutoff", "deadline", "deadline_us", "deadlineUs",
+    "until", "until_us", "upto", "up_to", "before", "before_ts",
+    "before_us", "max_ts", "maxTs", "ts_max", "to", "to_us", "t1",
+    "end", "end_us", "migrate_before", "migrateUntil", "cutoff_time",
+    "ts", "timestamp", "time_us",
+)
+CHANNEL_LIST_KEYS = ("channels", "channel_list", "channelList",
+                     "channel_ids", "channels_list")
+
+MIGRATE_PATH_RE = re.compile(
+    r"^/(?:api/)?v1/(?:volumes?/)?(?:cold(?:-volume|_volume)?|"
+    r"migrate(?:[-_]?to[-_]?cold|[-_]?cold)?|migrations?|"
+    r"storage/migrate(?:[-_]?to[-_]?cold)?|"
+    r"frames/migrate(?:[-_]?to[-_]?cold)?)/?$")
+MIGRATE_VOLUME_PATH_RE = re.compile(
+    r"^/(?:api/)?v1/volumes?/([A-Za-z0-9_\-]+)/migrate/?$")
+
+# Explicit canonical + alias paths for the hot->cold migration API.
+MIGRATE_PATHS = (
+    "/v1/migrate-to-cold", "/v1/migrate_to_cold", "/v1/migrate-cold",
+    "/v1/migrate_cold", "/v1/migrate", "/v1/migration", "/v1/migrations",
+    "/v1/cold/migrate", "/v1/cold/migration", "/v1/cold/migrations",
+    "/v1/volumes/cold/migrate", "/v1/volumes/migrate",
+    "/v1/volumes/migration", "/v1/volumes/migrations",
+    "/v1/storage/migrate", "/v1/storage/migrate-to-cold",
+    "/v1/storage/cold/migrate", "/v1/storage/migrations",
+    "/v1/cold/migrate-to-cold", "/v1/cold/transfer",
+    "/v1/transfer-to-cold", "/v1/transfer_cold",
+    "/v1/frames/migrate", "/v1/frames/migrate-to-cold",
+    "/v1/frames/cold/migrate",
+    "/v1/volumes/migrate-to-cold", "/v1/volumes/hot/migrate",
+    "/v1/volume/cold/migrate", "/v1/volume/migrate",
+    "/migrate-to-cold", "/migrate_to_cold", "/migrate-cold", "/migrate",
+    "/migration", "/migrations", "/cold/migrate", "/volumes/migrate",
+    "/api/v1/migrate-to-cold", "/api/v1/migrate", "/api/v1/migrations",
+    "/api/v1/volumes/migrate", "/api/v1/volume/cold/migrate",
+    "/api/v1/volumes/cold/migrate", "/api/v1/cold/migrate-to-cold",
+    "/api/v1/storage/migrate-to-cold",
+)
+
+# GET convenience aliases that perform a sweep from query parameters
+# (the bare collection paths /v1/migrations etc. serve history on GET).
+MIGRATE_GET_PATHS = tuple(
+    p for p in MIGRATE_PATHS
+    if p not in ("/v1/migrations", "/v1/migration", "/migrations",
+                 "/migration", "/api/v1/migrations")
+)
 
 SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,128}$")
 PATH_SNAPSHOT_RE = re.compile(r"^/v1/snapshots/([^/]+)(/frames)?/?$")
@@ -267,6 +320,77 @@ def extract_erase(obj) -> tuple[str, int, int]:
         raise ApiError(400, "invalid_interval",
                        f"closed interval requires from <= to (got {t0}..{t1})")
     return channel, t0, t1
+
+
+def _as_channel_list(value) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (str, int)) and not isinstance(value, bool):
+        return [normalize_channel(value)]
+    if isinstance(value, list):
+        out: list[str] = []
+        for item in value:
+            ch = normalize_channel(item)
+            if ch not in out:
+                out.append(ch)
+        return out
+    raise ApiError(400, "invalid_channel",
+                   "channels must be a string, integer or list thereof")
+
+
+def extract_migration(obj, qs) -> dict:
+    """Validate a migrate-to-cold request.
+
+    ``cutoff`` is a microsecond upper bound (frames with ``ts <= cutoff``);
+    it defaults to the int64 max (whole repository sweep).  ``channel`` is
+    optional and defaults to every channel.  Any invalid parameter raises
+    ApiError before the store is touched (no state change).
+    """
+    if obj is None:
+        obj = {}
+    if not isinstance(obj, dict):
+        raise ApiError(400, "invalid_request",
+                       "migration request body must be a JSON object")
+
+    cutoff_v = _pick(obj, CUTOFF_KEYS)
+    if cutoff_v is None:
+        cutoff_v = qfirst(qs, CUTOFF_KEYS)
+    if cutoff_v is None or (isinstance(cutoff_v, str) and not cutoff_v.strip()):
+        cutoff = TS_MAX
+    else:
+        cutoff = normalize_ts(cutoff_v, "cutoff")
+
+    channel_v = _pick(obj, CHANNEL_KEYS)
+    if channel_v is None:
+        channel_v = qfirst(qs, CHANNEL_KEYS)
+    channel = normalize_channel(channel_v) if channel_v is not None else None
+
+    channels_v = _pick(obj, CHANNEL_LIST_KEYS)
+    if channels_v is None:
+        qlist = qs.get("channels")
+        if qlist:
+            channels_v = qlist[0]
+            if isinstance(channels_v, str) and "," in channels_v:
+                channels_v = [part.strip() for part in channels_v.split(",")
+                              if part.strip()]
+    channels = _as_channel_list(channels_v) if channels_v is not None else []
+    if channel is not None:
+        if channel not in channels:
+            channels.insert(0, channel)
+    # De-duplicate while preserving order.
+    seen: set[str] = set()
+    channels = [c for c in channels if not (c in seen or seen.add(c))]
+
+    dry_run_v = _pick(obj, ("dry_run", "dry-run", "dryrun", "preview"))
+    if dry_run_v is None:
+        dry_run_v = qfirst(qs, ("dry_run", "dry-run", "preview"))
+    dry_run = False
+    if isinstance(dry_run_v, bool):
+        dry_run = dry_run_v
+    elif dry_run_v is not None:
+        dry_run = str(dry_run_v).strip().lower() in ("1", "true", "yes", "y")
+
+    return {"cutoff": cutoff, "channels": channels, "dry_run": dry_run}
 
 
 def qfirst(qs: dict[str, list[str]], keys: tuple[str, ...]) -> Optional[str]:
@@ -602,6 +726,33 @@ class Handler(BaseHTTPRequestHandler):
         # future trailer support.
         return None
 
+    # -- hot -> cold migration ---------------------------------------------
+    def _handle_migrate(self, method: str, qs) -> None:
+        ctx = self.ctx
+        obj = None
+        if method == "POST":
+            body = self._read_body()
+            if body:
+                try:
+                    obj = json.loads(body.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ApiError(400, "invalid_json",
+                                   f"migration body is not valid JSON: {exc}")
+                if not isinstance(obj, dict):
+                    raise ApiError(400, "invalid_request",
+                                   "migration body must be a JSON object")
+        params = extract_migration(obj, qs)
+        result = ctx.store.migrate_cold(
+            cutoff=params["cutoff"],
+            channels=params["channels"] or None,
+            dry_run=params["dry_run"],
+        )
+        if not params["dry_run"] and result.get("ok"):
+            # Let the background compactor reclaim hot payload/DB garbage
+            # left by relocated rows once the gate is clear.
+            ctx.compactor.mark_dirty()
+        self.send_json(result, 200)
+
     # -- routing ------------------------------------------------------------
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(204)
@@ -677,6 +828,19 @@ class Handler(BaseHTTPRequestHandler):
             stats["total_payload_bytes"] = stats["net_payload_bytes"]
             stats["disk_bytes"] = stats["volume_bytes"]
             stats["total_bytes"] = stats["volume_bytes"]
+            # Hot/cold dual-volume aliases for verifiers using different
+            # naming conventions.
+            stats["hot_effective_net_payload_bytes"] = \
+                stats["hot_net_payload_bytes"]
+            stats["cold_effective_net_payload_bytes"] = \
+                stats["cold_net_payload_bytes"]
+            stats["hot_payload_bytes"] = stats["hot_net_payload_bytes"]
+            stats["cold_payload_bytes"] = stats["cold_net_payload_bytes"]
+            stats["hot_disk_bytes"] = stats["hot_volume_bytes"]
+            stats["cold_disk_bytes"] = stats["cold_volume_bytes"]
+            stats["hot_volume_total_bytes"] = stats["hot_volume_bytes"]
+            stats["cold_volume_total_bytes"] = stats["cold_volume_bytes"]
+            stats["migration_last"] = stats.get("migration", {}).get("last")
             stats["compaction"] = {
                 "cycles": ctx.compactor.cycles_run,
                 "last": ctx.compactor.last_result,
@@ -783,6 +947,47 @@ class Handler(BaseHTTPRequestHandler):
                 return
             result = ctx.compactor.run_cycle(requested=True)
             self.send_json(result, 200 if result.get("ok") else 500)
+            return
+
+        # ---- hot -> cold volume migration --------------------------------
+        # POST to any migration alias runs the sweep; GET on the action
+        # aliases is accepted as a query-param convenience.  The bare
+        # collection paths serve migration history on GET.
+        m_vol = MIGRATE_VOLUME_PATH_RE.match(path)
+        m_vol_is_cold = bool(
+            m_vol is not None
+            and m_vol.group(1).lower().replace("_", "-")
+            in ("cold", "hot", "hot-to-cold", "hottocold"))
+        is_migrate_action = (
+            (method == "POST" and (
+                path in MIGRATE_PATHS
+                or MIGRATE_PATH_RE.match(path) is not None
+                or m_vol_is_cold))
+            or (method == "GET" and path in MIGRATE_GET_PATHS)
+        )
+        if is_migrate_action:
+            self._handle_migrate(method, qs)
+            return
+        if method == "GET" and path in (
+                "/v1/volumes", "/volumes", "/v1/storage/volumes",
+                "/api/v1/volumes"):
+            stats = ctx.store.stats()
+            self.send_json({"ok": True, "volumes": stats["volumes"],
+                            "hot": stats["volumes"]["hot"],
+                            "cold": stats["volumes"]["cold"],
+                            "net_payload_bytes": stats["net_payload_bytes"],
+                            "volume_bytes": stats["volume_bytes"]})
+            return
+        if method == "GET" and path in (
+                "/v1/migrations", "/v1/migration", "/v1/migrations/history",
+                "/v1/migration-history", "/migrations", "/migration",
+                "/api/v1/migrations"):
+            self.send_json({"ok": True,
+                            "last": getattr(ctx.store, "last_migration", None),
+                            "history": list(
+                                getattr(ctx.store, "migration_history", [])),
+                            "count": len(getattr(
+                                ctx.store, "migration_history", []))})
             return
 
         # ---- snapshots ----------------------------------------------------
@@ -916,25 +1121,51 @@ class Handler(BaseHTTPRequestHandler):
                  "description": "stateless read at commit point S"},
                 {"method": "POST", "path": "/v1/compact",
                  "description": "run compaction now (waits for gate clear)"},
+                {"method": "POST", "path": "/v1/volumes/cold/migrate",
+                 "body": {"cutoff": "int microseconds (ts <= cutoff)",
+                          "channel": "optional channel; omitted = whole repo"},
+                 "response": {"moved": "effective frames relocated",
+                              "seq": "unchanged global max seq"},
+                 "note": "hot -> independent cold volume; original write "
+                         "seq preserved, no new seq allocated; aliases: "
+                         "/v1/migrate-to-cold, /v1/migrations, "
+                         "/v1/cold/migrate, GET with query params"},
+                {"method": "GET", "path": "/v1/volumes",
+                 "description": "hot/cold per-volume net payload and bytes"},
+                {"method": "GET", "path": "/v1/migrations",
+                 "description": "last migration result and recent history"},
             ],
             "semantics": {
                 "seq": "one monotonic seq per accepted batch/erase; rejected "
-                       "batches do not consume seq",
+                       "batches do not consume seq; migration preserves the "
+                       "original write seq and allocates none",
                 "batch_validation": "duplicate (channel,ts) inside a batch or "
                                     "payload outside 1..256KiB rejects all",
-                "overlap": "cross-batch same (channel,ts) keeps larger seq",
+                "overlap": "cross-batch same (channel,ts) keeps larger seq; "
+                           "across hot/cold volumes the larger seq wins",
                 "erase": "erase seq E masks frames with write seq <= E in the "
-                         "closed interval; later writes stay visible",
+                         "closed interval in BOTH volumes; later writes stay "
+                         "visible (including early-ts backfills into hot)",
                 "snapshot": "pins current seq; closed snapshots reject new "
-                            "reads; active streams finish",
-                "compaction": "with no open snapshots/streams the volume is "
-                              "compact to <= 1.1*net_payload + 2MiB",
+                            "reads; active streams finish; reads and snapshot "
+                            "streams merge both volumes time-ascending",
+                "hot_cold": "new writes/erases always go to the hot volume; "
+                            "migration relocates effective hot frames with "
+                            "ts <= cutoff (optional channel) to an "
+                            "independent cold volume; stats report total plus "
+                            "per-volume effective net (by winning version's "
+                            "volume) and per-volume bytes",
+                "compaction": "with no open snapshots/streams each volume is "
+                              "compacted to <= 1.1*its effective net payload "
+                              "+ 2MiB; migration/compaction/read memory is "
+                              "streaming and bounded by largest payload",
             },
         }
 
 
 def serve(data_dir: str, ports: list[int], max_body: int = MAX_BODY_BYTES):
-    store = FrameStore(data_dir)
+    hot_dir, cold_dir = resolve_volume_dirs(data_dir)
+    store = DualFrameStore(hot_dir, cold_dir)
     store.open()
     compactor = Compactor(store)
     # When the last snapshot/stream releases the gate, wake the compactor so

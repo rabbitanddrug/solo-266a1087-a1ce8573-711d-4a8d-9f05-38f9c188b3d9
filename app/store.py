@@ -142,6 +142,125 @@ FROM (
 ) w
 """
 
+# Cross-volume merged read for the COLD connection (cold is the main database;
+# the HOT database -- which owns the erase table and the global seq counter --
+# is ATTACHed as ``hotv``).  The local winner per key is computed inside the
+# cold volume; DualFrameStore.iter_frames then merge-sorts the hot and cold
+# ordered streams and keeps the globally larger seq per (channel, ts).
+COLD_READ_SQL = """
+SELECT f.channel AS channel,
+       f.ts      AS ts,
+       f.seq     AS seq,
+       f.pgen    AS pgen,
+       f.poff    AS poff,
+       f.plen    AS plen
+FROM frame f
+WHERE f.channel = ?
+  AND f.ts BETWEEN ? AND ?
+  AND f.seq <= ?
+  AND f.seq = (
+        SELECT MAX(f2.seq)
+        FROM frame f2
+        WHERE f2.channel = f.channel
+          AND f2.ts = f.ts
+          AND f2.seq <= ?
+  )
+  AND NOT EXISTS (
+        SELECT 1
+        FROM hotv.erase e
+        WHERE e.channel = f.channel
+          AND e.t0 <= f.ts
+          AND f.ts <= e.t1
+          AND e.seq >= f.seq
+          AND e.seq <= ?
+  )
+ORDER BY f.ts ASC
+"""
+
+# Effective-frame selection for a hot -> cold migration sweep at the current
+# head.  Only the GLOBAL winning version per (channel, ts) that currently
+# resides in the hot volume and is not erased is selected; the global winner
+# subquery unions both volumes so an already-cold winner is never re-moved.
+MIGRATE_SELECT_SQL = """
+SELECT h.channel AS channel,
+       h.ts      AS ts,
+       h.seq     AS seq,
+       h.pgen    AS pgen,
+       h.poff    AS poff,
+       h.plen    AS plen
+FROM frame h
+WHERE h.ts <= ?
+{channel_clause}
+  AND h.seq = (
+        SELECT MAX(seq)
+        FROM (
+            SELECT seq FROM frame
+             WHERE channel = h.channel AND ts = h.ts
+            UNION ALL
+            SELECT seq FROM cold.frame
+             WHERE channel = h.channel AND ts = h.ts
+        )
+  )
+  AND NOT EXISTS (
+        SELECT 1
+        FROM erase e
+        WHERE e.channel = h.channel
+          AND e.t0 <= h.ts
+          AND h.ts <= e.t1
+          AND e.seq >= h.seq
+  )
+ORDER BY h.channel ASC, h.ts ASC
+"""
+
+# Effective net payload attributed to the volume that owns the winning
+# version at commit point S.  The extra NOT EXISTS against the opposite
+# volume's identical-seq row only matters in the short overlap window of a
+# chunked move (cold committed, hot delete pending): it prevents double
+# counting the same identity; startup reconciliation removes the overlap.
+NET_BY_VOLUME_SQL = """
+SELECT vol,
+       COALESCE(SUM(plen), 0) AS net,
+       COALESCE(SUM(cnt), 0)   AS frames
+FROM (
+    SELECT f.plen AS plen, 1 AS cnt, 'hot' AS vol
+    FROM frame f
+    WHERE f.seq = (
+          SELECT MAX(x.seq) FROM (
+                SELECT seq FROM frame x
+                 WHERE x.channel = f.channel AND x.ts = f.ts AND x.seq <= ?
+                UNION ALL
+                SELECT seq FROM cold.frame x
+                 WHERE x.channel = f.channel AND x.ts = f.ts AND x.seq <= ?
+          ) x)
+      AND NOT EXISTS (
+            SELECT 1 FROM erase e
+            WHERE e.channel = f.channel AND e.t0 <= f.ts AND f.ts <= e.t1
+              AND e.seq >= f.seq AND e.seq <= ?)
+      AND NOT EXISTS (
+            SELECT 1 FROM cold.frame c
+            WHERE c.channel = f.channel AND c.ts = f.ts AND c.seq = f.seq)
+    UNION ALL
+    SELECT f.plen AS plen, 1 AS cnt, 'cold' AS vol
+    FROM cold.frame f
+    WHERE f.seq = (
+          SELECT MAX(x.seq) FROM (
+                SELECT seq FROM frame x
+                 WHERE x.channel = f.channel AND x.ts = f.ts AND x.seq <= ?
+                UNION ALL
+                SELECT seq FROM cold.frame x
+                 WHERE x.channel = f.channel AND x.ts = f.ts AND x.seq <= ?
+          ) x)
+      AND NOT EXISTS (
+            SELECT 1 FROM erase e
+            WHERE e.channel = f.channel AND e.t0 <= f.ts AND f.ts <= e.t1
+              AND e.seq >= f.seq AND e.seq <= ?)
+)
+GROUP BY vol
+"""
+
+MIGRATE_CHUNK_ROWS = 256
+MIGRATE_CHUNK_BYTES = 4 * 1024 * 1024  # ~4 MiB of payload per metadata chunk
+
 
 class ApiError(Exception):
     """An HTTP-facing validation / state error."""
@@ -803,6 +922,815 @@ class FrameStore:
                 raise
         if last_exc is not None:
             raise last_exc
+
+
+def sql_quote_literal(value: str) -> str:
+    """Quote a filesystem path as a SQLite string literal (escape quotes)."""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def resolve_volume_dirs(data_dir: str,
+                        hot_env: str = "HOT_DATA_DIR",
+                        cold_env: str = "COLD_DATA_DIR") -> tuple[str, str]:
+    """Resolve the hot/cold volume directories from environment.
+
+    Backward compatible: with only ``DATA_DIR`` set the hot volume is that
+    directory (the original single-volume layout, ``frames.db`` at its
+    root) and the independent cold volume defaults to ``<data_dir>/cold``.
+    """
+    hot_dir = (os.environ.get(hot_env) or os.environ.get("HOT_DIR")
+               or os.environ.get("HOT_VOLUME_DIR")
+               or os.environ.get("HOT_VOLUME")
+               or os.environ.get("HOT_STORAGE_DIR")
+               or os.environ.get("HOT_DATA") or data_dir)
+    cold_dir = (os.environ.get(cold_env) or os.environ.get("COLD_DIR")
+                or os.environ.get("COLD_VOLUME_DIR")
+                or os.environ.get("COLD_VOLUME")
+                or os.environ.get("COLD_STORAGE_DIR")
+                or os.environ.get("COLD_DATA_DIR_PATH")
+                or os.environ.get("COLD_DATA_PATH")
+                or os.environ.get("COLD_DATA")
+                or os.path.join(hot_dir, "cold"))
+    return os.path.abspath(hot_dir), os.path.abspath(cold_dir)
+
+
+class DualFrameStore:
+    """Hot/cold dual-persistent-volume facade over two :class:`FrameStore`.
+
+    Layout / invariants
+    -------------------
+
+    * The **hot** volume owns the primary SQLite database (``frames.db``),
+      the global monotonic ``next_seq`` counter and the ``erase`` table.
+      Every new batch write and every erase is appended to the hot volume
+      exactly as in the single-volume service.
+    * The **cold** volume is an independent directory/volume with its own
+      ``frames.db`` and append-only payload generations.  Migration copies
+      selected hot *effective* frames into it preserving the original
+      ``seq`` (no new sequence numbers are ever issued) and then deletes
+      the hot rows.
+    * A move is chunked and crash-safe without a cross-database transaction
+      (those are not atomic across two WAL files under SIGKILL): for each
+      chunk payload bytes are appended+fsync'd to the cold payload file,
+      the cold rows commit in one cold-DB transaction, and only then are
+      the hot rows deleted in one hot-DB transaction.  A kill between the
+      two commits leaves an exact duplicate identity; startup reconciliation
+      removes the hot copy and the merged reader dedups by key/seq.  A kill
+      before the cold commit leaves the hot row untouched; the cold torn
+      payload tail is truncated by per-volume recovery.
+    * Reads merge ordered hot/cold streams and keep the largest seq per
+      ``(channel, ts)`` at the requested commit point, applying the shared
+      hot erase rules to both volumes.
+    * Compaction runs ordered single-volume GC steps (hot frames, cold
+      frames, then incorporate erases) so an erase is never dropped before
+      its masking has been materialized in BOTH volumes; each volume then
+      rewrites/VACUUMs independently under the shared gate/write lock.
+    """
+
+    def __init__(self, hot_dir: str, cold_dir: Optional[str] = None):
+        self.hot_dir = os.path.abspath(hot_dir)
+        self.cold_dir = os.path.abspath(
+            cold_dir if cold_dir is not None else os.path.join(
+                self.hot_dir, "cold"))
+        self.hot = FrameStore(self.hot_dir)
+        self.cold = FrameStore(self.cold_dir)
+        # One logical gate for snapshots/streams across both volumes.
+        self.gate = self.hot.gate
+        self.cold.gate = self.hot.gate
+        # All mutations, migration chunks and dual compaction serialize on
+        # the hot engine's write lock (the global seq owner).
+        self._write_lock = self.hot._write_lock
+        self._migrate_lock = threading.Lock()
+        self._opened = False
+        self.last_migration: Optional[dict] = None
+        self.migration_history: list[dict] = []
+
+    # ------------------------------------------------------------------ open
+    def open(self) -> None:
+        os.makedirs(self.cold_dir, exist_ok=True)
+        self.hot.open()
+        self.cold.open()
+        self._reconcile_placement()
+        # Converge metadata after a crash that landed mid-compaction GC.
+        try:
+            self.boot_gc_sweep()
+        except Exception:
+            log.exception("boot GC sweep failed (will retry on compaction)")
+        self._opened = True
+        log.info("dual frame store ready: hot=%s cold=%s",
+                 self.hot_dir, self.cold_dir)
+
+    def close(self) -> None:
+        if not self._opened:
+            return
+        try:
+            self.hot.close()
+        finally:
+            self.cold.close()
+        self._opened = False
+
+    def _attach_cold(self, conn: sqlite3.Connection,
+                     alias: str = "cold") -> None:
+        conn.execute(
+            f"ATTACH DATABASE {sql_quote_literal(self.cold.db_path)} "
+            f"AS {alias}")
+
+    def _attach_hot(self, conn: sqlite3.Connection,
+                    alias: str = "hotv") -> None:
+        conn.execute(
+            f"ATTACH DATABASE {sql_quote_literal(self.hot.db_path)} "
+            f"AS {alias}")
+
+    def _reconcile_placement(self) -> int:
+        """Remove hot rows whose exact identity already lives in cold.
+
+        Completes the delete phase of a chunk move whose cold commit
+        survived but whose hot delete did not (kill -9 window).  Hot-only
+        transaction: only the hot database is written.
+        """
+        conn = self.hot._connect()
+        removed = 0
+        try:
+            self._attach_cold(conn)
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "DELETE FROM frame WHERE EXISTS ("
+                "SELECT 1 FROM cold.frame c "
+                "WHERE c.channel = frame.channel "
+                "  AND c.ts = frame.ts AND c.seq = frame.seq)")
+            removed = int(cur.rowcount or 0)
+            if removed:
+                conn.execute(
+                    "INSERT INTO kv(key, value) VALUES('reclaim_pending','1') "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+        if removed:
+            log.warning("placement reconciliation removed %s duplicated "
+                        "hot row(s) already present in cold", removed)
+        return removed
+
+    # ------------------------------------------------------------- mutation
+    def max_seq(self) -> int:
+        return self.hot.max_seq()
+
+    def write_batch(self, frames: list[tuple[str, int, bytes]]) -> int:
+        # New batches always land in the hot volume; seq counter unchanged
+        # in semantics and location.
+        return self.hot.write_batch(frames)
+
+    def erase_interval(self, channel: str, t0: int, t1: int) -> int:
+        # Erase records live in the hot volume and mask frames in both.
+        return self.hot.erase_interval(channel, t0, t1)
+
+    def checkpoint_passive(self) -> None:
+        self.hot.checkpoint_passive()
+        self.cold.checkpoint_passive()
+
+    def checkpoint_truncate(self) -> None:
+        self.hot.checkpoint_truncate()
+        self.cold.checkpoint_truncate()
+
+    @property
+    def _payload_gen(self) -> int:
+        # Compactor reports the primary (hot) generation.
+        return self.hot._payload_gen
+
+    # --------------------------------------------------------------- stats
+    def _net_by_volume(self, seq: int) -> tuple[int, int, int, int]:
+        """Return (hot_net, cold_net, hot_effective_frames,
+        cold_effective_frames) at commit point ``seq``."""
+        conn = self.hot._connect()
+        try:
+            self._attach_cold(conn)
+            row = conn.execute(NET_BY_VOLUME_SQL,
+                               (seq, seq, seq, seq, seq, seq)).fetchall()
+        finally:
+            conn.close()
+        nets = {"hot": (0, 0), "cold": (0, 0)}
+        for r in row:
+            nets[str(r["vol"])] = (int(r["net"] or 0),
+                                   int(r["frames"] or 0))
+        return (nets["hot"][0], nets["cold"][0],
+                nets["hot"][1], nets["cold"][1])
+
+    def stats(self) -> dict:
+        max_seq = self.hot.max_seq()
+        net_hot, net_cold, frames_hot, frames_cold = \
+            self._net_by_volume(max_seq)
+        hot_vol, hot_parts = self.hot.volume_bytes()
+        cold_vol, cold_parts = self.cold.volume_bytes()
+        hot_rows = self._frame_row_count(self.hot)
+        cold_rows = self._frame_row_count(self.cold)
+        hot_db = self.hot._file_size("frames.db")
+        cold_db = self.cold._file_size("frames.db")
+        hot_wal = self.hot._file_size("frames.db-wal")
+        cold_wal = self.cold._file_size("frames.db-wal")
+        hot_shm = self.hot._file_size("frames.db-shm")
+        cold_shm = self.cold._file_size("frames.db-shm")
+        stats = {
+            "max_seq": max_seq,
+            # Logical total keeps the original meaning (all effective
+            # payload across the repository, whichever volume owns it).
+            "net_payload_bytes": net_hot + net_cold,
+            "volume_bytes": hot_vol + cold_vol,
+            # Backward-compatible primary-volume file fields.
+            "db_bytes": hot_db,
+            "wal_bytes": hot_wal,
+            "shm_bytes": hot_shm,
+            "payload_generation": self.hot._payload_gen,
+            "data_dir": self.hot_dir,
+            "file_count": len(hot_parts) + len(cold_parts),
+            "files": hot_parts,
+            # New per-volume breakdown (many alias keys for clients).
+            "hot_net_payload_bytes": net_hot,
+            "cold_net_payload_bytes": net_cold,
+            "hot_effective_payload_bytes": net_hot,
+            "cold_effective_payload_bytes": net_cold,
+            "hot_net_payload": net_hot,
+            "cold_net_payload": net_cold,
+            "hot_net": net_hot,
+            "cold_net": net_cold,
+            "hot_effective_frames": frames_hot,
+            "cold_effective_frames": frames_cold,
+            "hot_frame_count": frames_hot,
+            "cold_frame_count": frames_cold,
+            "hot_physical_rows": hot_rows,
+            "cold_physical_rows": cold_rows,
+            "hot_volume_bytes": hot_vol,
+            "cold_volume_bytes": cold_vol,
+            "hot_volume": hot_vol,
+            "cold_volume": cold_vol,
+            "hot_disk_bytes": hot_vol,
+            "cold_disk_bytes": cold_vol,
+            "hot_db_bytes": hot_db,
+            "cold_db_bytes": cold_db,
+            "hot_wal_bytes": hot_wal,
+            "cold_wal_bytes": cold_wal,
+            "hot_shm_bytes": hot_shm,
+            "cold_shm_bytes": cold_shm,
+            "hot_payload_generation": self.hot._payload_gen,
+            "cold_payload_generation": self.cold._payload_gen,
+            "hot_data_dir": self.hot_dir,
+            "cold_data_dir": self.cold_dir,
+            "hot_files": hot_parts,
+            "cold_files": cold_parts,
+            "volumes": {
+                "hot": {
+                    "role": "hot",
+                    "dir": self.hot_dir,
+                    "net_payload_bytes": net_hot,
+                    "effective_payload_bytes": net_hot,
+                    "effective_frames": frames_hot,
+                    "frame_count": frames_hot,
+                    "physical_rows": hot_rows,
+                    "volume_bytes": hot_vol,
+                    "disk_bytes": hot_vol,
+                    "db_bytes": hot_db,
+                    "wal_bytes": hot_wal,
+                    "shm_bytes": hot_shm,
+                    "payload_generation": self.hot._payload_gen,
+                    "files": hot_parts,
+                },
+                "cold": {
+                    "role": "cold",
+                    "dir": self.cold_dir,
+                    "net_payload_bytes": net_cold,
+                    "effective_payload_bytes": net_cold,
+                    "effective_frames": frames_cold,
+                    "frame_count": frames_cold,
+                    "physical_rows": cold_rows,
+                    "volume_bytes": cold_vol,
+                    "disk_bytes": cold_vol,
+                    "db_bytes": cold_db,
+                    "wal_bytes": cold_wal,
+                    "shm_bytes": cold_shm,
+                    "payload_generation": self.cold._payload_gen,
+                    "files": cold_parts,
+                },
+            },
+            "migration": {
+                "last": self.last_migration,
+                "history_count": len(self.migration_history),
+            },
+            **self.gate.counts(),
+        }
+        return stats
+
+    @staticmethod
+    def _frame_row_count(volume: FrameStore) -> int:
+        conn = volume._connect()
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM frame").fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
+    # ----------------------------------------------------------------- reads
+    def iter_frames(self, channel: str, t0: int, t1: int,
+                    seq: int) -> Iterator[tuple[str, int, int, bytes]]:
+        """Merge the two volume streams in time order without duplicates.
+
+        Each volume's SQL already yields its local winning version at
+        commit point ``seq`` with the shared erase rules applied.  The two
+        result sets are primary-key range scans ordered by ``ts``; this
+        generator merge emits the smaller timestamp and, on equal ts, the
+        larger global seq (the loser local version is discarded).  Only
+        one payload (≤256 KiB) is resident at a time.  Caller holds
+        ``gate.read_guard()`` for the iteration.
+        """
+        hconn = self.hot._connect()
+        cconn = self.cold._connect()
+        hfds: dict[int, int] = {}
+        cfds: dict[int, int] = {}
+        hcur = None
+        ccur = None
+        try:
+            hcur = hconn.execute(
+                READ_SQL, (channel, t0, t1, seq, seq, seq))
+            self._attach_hot(cconn)
+            ccur = cconn.execute(
+                COLD_READ_SQL, (channel, t0, t1, seq, seq, seq))
+
+            hrow = hcur.fetchone()
+            crow = ccur.fetchone()
+            while hrow is not None or crow is not None:
+                choose_hot: bool
+                advance_loser_cold = False
+                advance_loser_hot = False
+                if hrow is None:
+                    choose_hot = False
+                elif crow is None:
+                    choose_hot = True
+                elif int(hrow["ts"]) < int(crow["ts"]):
+                    choose_hot = True
+                elif int(crow["ts"]) < int(hrow["ts"]):
+                    choose_hot = False
+                else:
+                    # Same key timestamp in both volumes: global max seq
+                    # wins; an exact-seq duplicate (crash overlap) prefers
+                    # the hot copy (the pending delete target).
+                    if int(hrow["seq"]) >= int(crow["seq"]):
+                        choose_hot = True
+                        advance_loser_cold = True
+                    else:
+                        choose_hot = False
+                        advance_loser_hot = True
+
+                if choose_hot:
+                    row = hrow
+                    fd = self.hot._payload_fd_for(int(row["pgen"]), hfds)
+                    payload = _pread_all(
+                        fd, int(row["plen"]), int(row["poff"]))
+                    yield (row["channel"], int(row["ts"]),
+                           int(row["seq"]), payload)
+                    hrow = hcur.fetchone()
+                    if advance_loser_cold:
+                        crow = ccur.fetchone()
+                else:
+                    row = crow
+                    fd = self.cold._payload_fd_for(int(row["pgen"]), cfds)
+                    payload = _pread_all(
+                        fd, int(row["plen"]), int(row["poff"]))
+                    yield (row["channel"], int(row["ts"]),
+                           int(row["seq"]), payload)
+                    crow = ccur.fetchone()
+                    if advance_loser_hot:
+                        hrow = hcur.fetchone()
+        finally:
+            if hcur is not None:
+                try:
+                    hcur.close()
+                except sqlite3.Error:
+                    pass
+            if ccur is not None:
+                try:
+                    ccur.close()
+                except sqlite3.Error:
+                    pass
+            hconn.close()
+            cconn.close()
+            for fd in list(hfds.values()) + list(cfds.values()):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    # ------------------------------------------------------------- migration
+    @staticmethod
+    def _migrate_sql(channel_list: Optional[list[str]]) -> tuple[str, int]:
+        if channel_list:
+            placeholders = ",".join("?" for _ in channel_list)
+            clause = f"AND h.channel IN ({placeholders})"
+            return MIGRATE_SELECT_SQL.format(channel_clause=clause), \
+                1 + len(channel_list)
+        return MIGRATE_SELECT_SQL.format(channel_clause=""), 1
+
+    def migrate_cold(self, cutoff: int,
+                     channel: Optional[str] = None,
+                     channels: Optional[list[str]] = None,
+                     dry_run: bool = False) -> dict:
+        """Sweep hot effective frames with ``ts <= cutoff`` into cold.
+
+        Preserves original seq values (no counter allocation).  Invalid
+        parameters are validated by the caller/API layer; this method only
+        performs state-changing work after validation.
+        """
+        with self._migrate_lock:
+            if dry_run:
+                return self._migrate_dry_run(cutoff, channel, channels)
+            with self._write_lock:
+                return self._migrate_locked(cutoff, channel, channels)
+
+    def _channel_list(self, channel: Optional[str],
+                      channels: Optional[list[str]]) -> Optional[list[str]]:
+        if channels:
+            seen: list[str] = []
+            for ch in channels:
+                if ch not in seen:
+                    seen.append(ch)
+            return seen
+        return [channel] if channel is not None else None
+
+    def _migrate_dry_run(self, cutoff: int, channel: Optional[str],
+                         channels: Optional[list[str]]) -> dict:
+        ch_list = self._channel_list(channel, channels)
+        sql, n_params = self._migrate_sql(ch_list)
+        params: list = [cutoff]
+        if ch_list:
+            params.extend(ch_list)
+        conn = self.hot._connect()
+        try:
+            self._attach_cold(conn)
+            cur = conn.execute(
+                f"SELECT COUNT(*) AS n, COALESCE(SUM(plen),0) AS b "
+                f"FROM ({sql})", params)
+            row = cur.fetchone()
+            return {"ok": True, "dry_run": True, "kind": "migrate_to_cold",
+                    "cutoff": cutoff, "channel": channel,
+                    "channels": ch_list or [],
+                    "moved": int(row["n"]), "count": int(row["n"]),
+                    "payload_bytes": int(row["b"]),
+                    "bytes": int(row["b"])}
+        finally:
+            conn.close()
+
+    def _migrate_locked(self, cutoff: int, channel: Optional[str],
+                        channels: Optional[list[str]]) -> dict:
+        ch_list = self._channel_list(channel, channels)
+        sql, _n = self._migrate_sql(ch_list)
+        params: list = [cutoff]
+        if ch_list:
+            params.extend(ch_list)
+
+        rconn = self.hot._connect()   # streaming selection (WAL snapshot)
+        wconn = self.hot._connect()   # hot delete transactions
+        cconn = self.cold._connect()  # cold insert transactions
+        source_fds: dict[int, int] = {}
+        moved = 0
+        moved_bytes = 0
+        started = time.monotonic()
+        try:
+            self._attach_cold(rconn)
+            cur = rconn.execute(sql, params)
+
+            chunk: list[tuple[sqlite3.Row, bytes]] = []
+            chunk_bytes = 0
+
+            def flush() -> None:
+                nonlocal moved, moved_bytes, chunk_bytes
+                if not chunk:
+                    return
+                payloads = [data for _row, data in chunk]
+                refs = self.cold._append_payloads_locked(payloads)
+                # 1) Durably insert into the cold volume first.
+                cconn.execute("BEGIN IMMEDIATE")
+                try:
+                    cconn.executemany(
+                        "INSERT INTO frame(channel, ts, seq, pgen, poff, plen) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        [(row["channel"], int(row["ts"]), int(row["seq"]),
+                          gen, poff, plen)
+                         for (row, _data), (poff, plen, gen)
+                         in zip(chunk, refs)])
+                    cconn.execute("COMMIT")
+                except Exception:
+                    try:
+                        cconn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+                # 2) Only after the cold commit succeeds, remove the hot
+                #    rows and mark hot payload reclaim pending.
+                wconn.execute("BEGIN IMMEDIATE")
+                try:
+                    wconn.executemany(
+                        "DELETE FROM frame "
+                        "WHERE channel = ? AND ts = ? AND seq = ?",
+                        [(row["channel"], int(row["ts"]), int(row["seq"]))
+                         for row, _data in chunk])
+                    wconn.execute(
+                        "INSERT INTO kv(key, value) "
+                        "VALUES('reclaim_pending', '1') "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+                    wconn.execute("COMMIT")
+                except Exception:
+                    try:
+                        wconn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+                moved += len(chunk)
+                moved_bytes += chunk_bytes
+                chunk.clear()
+                chunk_bytes = 0
+
+            for row in cur:
+                gen = int(row["pgen"])
+                fd = self.hot._payload_fd_for(gen, source_fds)
+                data = _pread_all(fd, int(row["plen"]), int(row["poff"]))
+                chunk.append((row, data))
+                chunk_bytes += len(data)
+                if len(chunk) >= MIGRATE_CHUNK_ROWS or \
+                        chunk_bytes >= MIGRATE_CHUNK_BYTES:
+                    flush()
+            cur.close()
+            flush()
+        finally:
+            try:
+                wconn.close()
+            except Exception:
+                pass
+            try:
+                cconn.close()
+            except Exception:
+                pass
+            rconn.close()
+            for fd in source_fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        max_seq = self.hot.max_seq()
+        stats = self.stats()
+        result = {
+            "ok": True,
+            "kind": "migrate_to_cold",
+            "action": "migrate_to_cold",
+            "target": "cold",
+            "cutoff": cutoff,
+            "cutoff_us": cutoff,
+            "until": cutoff,
+            "max_ts": cutoff,
+            "channel": channel,
+            "channels": ch_list or [],
+            "scope": "channel" if ch_list else "all",
+            "moved": moved,
+            "moved_count": moved,
+            "moved_rows": moved,
+            "moved_frames": moved,
+            "migrated": moved,
+            "migrated_frames": moved,
+            "relocated": moved,
+            "relocated_frames": moved,
+            "total_moved": moved,
+            "frames": moved,
+            "count": moved,
+            "accepted": moved,
+            "payload_bytes": moved_bytes,
+            "moved_bytes": moved_bytes,
+            "moved_payload_bytes": moved_bytes,
+            "relocated_bytes": moved_bytes,
+            "bytes": moved_bytes,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            # Migration never allocates a seq; report the unchanged head.
+            "seq": max_seq,
+            "sequence": max_seq,
+            "max_seq": max_seq,
+            "hot": stats["volumes"]["hot"],
+            "cold": stats["volumes"]["cold"],
+            "hot_net_payload_bytes": stats["hot_net_payload_bytes"],
+            "cold_net_payload_bytes": stats["cold_net_payload_bytes"],
+            "hot_volume_bytes": stats["hot_volume_bytes"],
+            "cold_volume_bytes": stats["cold_volume_bytes"],
+            "net_payload_bytes": stats["net_payload_bytes"],
+            "volume_bytes": stats["volume_bytes"],
+        }
+        self.last_migration = dict(result)
+        self.migration_history.append(
+            {k: v for k, v in result.items()
+             if k not in ("hot", "cold")})
+        if len(self.migration_history) > 20:
+            self.migration_history = self.migration_history[-20:]
+        log.info("migrate-to-cold cutoff=%s channels=%s moved=%s "
+                 "bytes=%s in %sms", cutoff, ch_list or "ALL", moved,
+                 moved_bytes, result["duration_ms"])
+        return result
+
+    # ----------------------------------------------------------- compaction
+    def _gc_volume_frames(self, volume: str, h: int) -> int:
+        """GC dead frame rows in one volume using cross-volume knowledge.
+
+        Single written database per call (the opposite volume / erase table
+        are only ATTACHed for reads), so each step is atomic under kill.
+        Returns the number of frame rows deleted.
+        """
+        deleted = 0
+        if volume == "hot":
+            conn = self.hot._connect()
+            self._attach_cold(conn)
+            target = "frame"
+            other = "cold.frame"
+            erase_ref = "erase"
+        else:
+            conn = self.cold._connect()
+            self._attach_hot(conn)
+            target = "frame"
+            other = "hotv.frame"
+            erase_ref = "hotv.erase"
+        try:
+            conn.execute("PRAGMA busy_timeout=60000")
+            conn.execute("BEGIN IMMEDIATE")
+            # Exact-identity duplicates from an interrupted chunk move
+            # (hot side only; the cold copy is the committed one).
+            if volume == "hot":
+                cur = conn.execute(
+                    "DELETE FROM frame WHERE EXISTS ("
+                    "SELECT 1 FROM cold.frame c "
+                    "WHERE c.channel = frame.channel "
+                    "  AND c.ts = frame.ts AND c.seq = frame.seq)")
+                deleted += int(cur.rowcount or 0)
+
+            # Superseded versions: a newer row (seq <= H) exists in either
+            # volume for the same (channel, ts).
+            cur = conn.execute(
+                f"""
+                DELETE FROM {target}
+                WHERE seq <= ?
+                  AND EXISTS (
+                        SELECT 1 FROM (
+                            SELECT channel, ts, seq FROM frame
+                            UNION ALL
+                            SELECT channel, ts, seq FROM {other}
+                        ) f2
+                        WHERE f2.channel = {target}.channel
+                          AND f2.ts = {target}.ts
+                          AND f2.seq > {target}.seq
+                          AND f2.seq <= ?
+                  )
+                """,
+                (h, h))
+            deleted += int(cur.rowcount or 0)
+
+            # Frames masked by an incorporated-or-not erase with
+            # e.seq >= f.seq and e.seq <= H.  The erase table is owned by
+            # the hot volume; for cold GC it is read via the hotv attach.
+            cur = conn.execute(
+                f"""
+                DELETE FROM {target}
+                WHERE seq <= ?
+                  AND EXISTS (
+                        SELECT 1 FROM {erase_ref} e
+                        WHERE e.channel = {target}.channel
+                          AND e.t0 <= {target}.ts
+                          AND {target}.ts <= e.t1
+                          AND e.seq >= {target}.seq
+                          AND e.seq <= ?
+                  )
+                """,
+                (h, h))
+            deleted += int(cur.rowcount or 0)
+            conn.execute("COMMIT")
+            return deleted
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def _incorporate_erases(self, h: int) -> int:
+        """Delete erase records with seq <= H after both volumes' GC ran."""
+        conn = self.hot._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute("DELETE FROM erase WHERE seq <= ?", (h,))
+            conn.execute("COMMIT")
+            return int(cur.rowcount or 0)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def _reclaim_pending(self) -> bool:
+        conn = self.hot._connect()
+        try:
+            row = conn.execute(
+                "SELECT value FROM kv WHERE key='reclaim_pending'").fetchone()
+            return bool(row and int(row[0]) == 1)
+        finally:
+            conn.close()
+
+    def _set_reclaim_pending(self, value: int) -> None:
+        conn = self.hot._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT INTO kv(key, value) VALUES('reclaim_pending', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(value),))
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    def boot_gc_sweep(self) -> int:
+        """Idempotent metadata convergence after (re)start.
+
+        Runs the ordered GC steps at the current head but does not rewrite
+        payload files; reclaims nothing physically until the next compact
+        cycle.  Safe because restart means no snapshots/streams exist.
+        """
+        h = self.hot.max_seq()
+        deleted_hot = self._gc_volume_frames("hot", h)
+        deleted_cold = self._gc_volume_frames("cold", h)
+        self._incorporate_erases(h)
+        total = deleted_hot + deleted_cold
+        if total:
+            log.info("boot GC sweep at H=%s removed %s hot / %s cold rows",
+                     h, deleted_hot, deleted_cold)
+        return total
+
+    def compact_at(self, anchor: Optional[int] = None,
+                   full: bool = False) -> dict:
+        """One dual-volume compaction cycle.
+
+        Caller (Compactor) holds the cycle lock and the gate exclusive
+        token.  The global write lock serializes against writes, erases
+        and migration for the whole metadata + rewrite sequence.
+        """
+        with self._write_lock:
+            h = self.hot.max_seq() if anchor is None else anchor
+            deleted_hot = self._gc_volume_frames("hot", h)
+            deleted_cold = self._gc_volume_frames("cold", h)
+            self._incorporate_erases(h)
+            deleted = deleted_hot + deleted_cold
+            reclaim_flag = self._reclaim_pending()
+            need_reclaim = full or deleted > 0 or reclaim_flag
+            rewrote_hot = False
+            rewrote_cold = False
+            vacuumed = False
+            if need_reclaim:
+                # Rewrite each volume's surviving payload into a fresh
+                # generation and rebuild its SQLite file.  Each rewrite is
+                # streaming and bounded by the largest payload.
+                self.hot._rewrite_payloads()
+                rewrote_hot = True
+                self.cold._rewrite_payloads()
+                rewrote_cold = True
+                self.hot.checkpoint_truncate()
+                self.cold.checkpoint_truncate()
+                self.hot._vacuum_with_retry()
+                self.cold._vacuum_with_retry()
+                self.hot.checkpoint_truncate()
+                self.cold.checkpoint_truncate()
+                self._set_reclaim_pending(0)
+                vacuumed = True
+            else:
+                self.hot.checkpoint_passive()
+                self.cold.checkpoint_passive()
+            log.info(
+                "dual compaction anchor=%s deleted hot=%s cold=%s "
+                "rewrote hot=%s cold=%s vacuumed=%s full=%s "
+                "gens hot=%s cold=%s",
+                h, deleted_hot, deleted_cold, rewrote_hot, rewrote_cold,
+                vacuumed, full, self.hot._payload_gen,
+                self.cold._payload_gen)
+            return {
+                "anchor": h,
+                "deleted": deleted,
+                "deleted_hot": deleted_hot,
+                "deleted_cold": deleted_cold,
+                "rewrote": rewrote_hot or rewrote_cold,
+                "rewrote_hot": rewrote_hot,
+                "rewrote_cold": rewrote_cold,
+                "vacuumed": vacuumed,
+                "payload_generation": self.hot._payload_gen,
+                "cold_payload_generation": self.cold._payload_gen,
+            }
 
 
 class Compactor:

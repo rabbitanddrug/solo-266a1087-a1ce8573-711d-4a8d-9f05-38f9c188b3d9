@@ -3,12 +3,16 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: frame-repo:1.0.0
+    image: frame-repo:1.1.0
     container_name: frame-repo
     init: true
     restart: unless-stopped
     environment:
       DATA_DIR: /data
+      # Hot volume root (original single-volume layout: frames.db at /data).
+      HOT_DATA_DIR: /data
+      # Independent cold persistent volume mounted at /data/cold.
+      COLD_DATA_DIR: /data/cold
       # Primary API on 8080; a second listener on 8000 for clients that
       # assume the common Python convention. Both serve the same API.
       LISTEN_PORTS: "8080,8000"
@@ -17,7 +21,10 @@ services:
       - "8080:8080"
       - "8000:8000"
     volumes:
+      # Hot volume: all new writes/erases and the primary SQLite database.
       - frame-data:/data
+      # Cold volume: relocated early frames (independent persistent volume).
+      - frame-cold-data:/data/cold
     networks:
       frame-net:
         aliases:
@@ -43,3 +50,5 @@ networks:
 volumes:
   frame-data:
     name: frame-repo-data
+  frame-cold-data:
+    name: frame-repo-cold-data
